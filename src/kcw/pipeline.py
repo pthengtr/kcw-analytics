@@ -213,6 +213,14 @@ def cmd_sync_simas_sidet(_args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sync_vat(_args: argparse.Namespace) -> int:
+    """Refresh VAT purchase/sales warehouse tables from live PARTS9."""
+    from src.kcw.vat_sync import run_sync_vat
+
+    run_sync_vat()
+    return 0
+
+
 def cmd_upload_brdet_bpdet(_args: argparse.Namespace) -> int:
     """Drive raw_hq_brdet/bpdet CSVs -> raw_kcw (HQ only)."""
     from src.kcw.upload_raw import upload_brdet_bpdet
@@ -704,6 +712,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Extract HQ SIDET/SIMAS then upload latest 6 months to raw_kcw",
     )
     ssi.set_defaults(func=cmd_sync_simas_sidet)
+
+    svat = sub.add_parser(
+        "sync-vat",
+        help=(
+            "On-demand VAT refresh: extract HQ PIMAS/PIDET and HQ+SYP SIMAS/SIDET, "
+            "upload purchases, rebuild curated sales facts, TAR catch-up"
+        ),
+    )
+    svat.set_defaults(func=cmd_sync_vat)
 
     ubc = sub.add_parser(
         "upload-brdet-bpdet",
