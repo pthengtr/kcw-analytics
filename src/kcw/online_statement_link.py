@@ -54,7 +54,8 @@ def as_decimal(value: object) -> Decimal:
     if isinstance(value, Decimal):
         return _q(value)
     text = as_text(value).replace(",", "")
-    if text in {"", "-"}:
+    # TikTok writes "/" in empty amount and reason cells.
+    if text in {"", "-", "/"}:
         return Decimal("0")
     return _q(Decimal(text))
 
@@ -701,6 +702,25 @@ def parse_tiktok_rows(
     return orders, withdrawals
 
 
+def _tiktok_fee_end(idx: dict[str, int], header_len: int) -> int:
+    """Stop fee columns before the adjustment amount and the text that follows it.
+
+    Older ICE exports named the adjustment จำนวนการปรับยอด. The Dec 2026
+    export renamed that amount to การปรับยอด and added เหตุผลในการปรับ,
+    which holds "/" or a Thai reason. Reading through the end of the header
+    then raises decimal.ConversionSyntax.
+    """
+    for name in (
+        "จำนวนการปรับยอด",
+        "การปรับยอด",
+        "เหตุผลในการปรับ",
+        "หมายเลขคำสั่งซื้อที่เกี่ยวข้อง",
+    ):
+        if name in idx:
+            return idx[name]
+    return header_len
+
+
 def _tiktok_orders(rows: list[tuple]) -> list[StatementLine]:
     if not rows:
         return []
@@ -715,7 +735,7 @@ def _tiktok_orders(rows: list[tuple]) -> list[StatementLine]:
     gross_col = idx.get("รายได้ทั้งหมด")
     fee_total_col = idx.get("ค่าธรรมเนียมทั้งหมด")
     fee_start = fee_total_col + 1 if fee_total_col is not None else None
-    fee_end = idx.get("จำนวนการปรับยอด", len(header))
+    fee_end = _tiktok_fee_end(idx, len(header))
 
     lines: list[StatementLine] = []
     for row in rows[1:]:
@@ -758,6 +778,18 @@ def _tiktok_orders(rows: list[tuple]) -> list[StatementLine]:
     return lines
 
 
+_TIKTOK_WITHDRAWAL_TYPES = {"withdrawal", "จำนวนเงินที่ชำระ"}
+_TIKTOK_TRANSFERRED_STATUSES = {"transferred", "โอนสำเร็จแล้ว", "ชำระเงินแล้ว"}
+
+
+def _tiktok_is_withdrawal(value: object) -> bool:
+    return as_text(value).lower() in _TIKTOK_WITHDRAWAL_TYPES
+
+
+def _tiktok_is_transferred(value: object) -> bool:
+    return as_text(value).lower() in _TIKTOK_TRANSFERRED_STATUSES
+
+
 def _tiktok_withdrawals(
     rows: list[tuple],
     *,
@@ -778,10 +810,10 @@ def _tiktok_withdrawals(
     for row in rows[1:]:
         if not row or type_col >= len(row):
             continue
-        if as_text(row[type_col]).lower() != "withdrawal":
+        if not _tiktok_is_withdrawal(row[type_col] if type_col < len(row) else ""):
             continue
         status = as_text(row[status_col]) if status_col < len(row) else ""
-        if status.lower() != "transferred":
+        if not _tiktok_is_transferred(status):
             continue
         when_text = as_text(row[when_col]) if when_col < len(row) else ""
         payout_at = _parse_date(when_text, ("%Y/%m/%d", "%Y-%m-%d"))
