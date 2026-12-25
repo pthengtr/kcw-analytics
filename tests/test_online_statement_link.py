@@ -8,6 +8,7 @@ from src.kcw.online_statement_link import (
     BankCredit,
     Payout,
     StatementLine,
+    as_decimal,
     assign_tiktok,
     collect_payouts,
     drop_repeated_shopee_orders,
@@ -237,6 +238,77 @@ def test_tiktok_orders_follow_the_withdrawal_that_sweeps_them():
     assert swept == {"585982682407208429", "585982682407208430"}
     assert by_ref["3703"].lines[0].fees[0].name == "ค่าคอมมิชชั่น TikTok Shop"
     assert pending[0].lines[0].order_id == "585982682407208431"
+
+
+def test_as_decimal_treats_tiktok_slash_as_zero():
+    assert as_decimal("/") == Decimal("0.00")
+    assert as_decimal("301.6") == Decimal("301.60")
+
+
+def test_tiktok_dec_export_reads_renamed_adjustment_and_thai_withdrawal():
+    orders = [
+        (
+            "หมายเลขคำสั่งซื้อ/การปรับ",
+            "ประเภทธุรกรรม",
+            "เวลาที่ชำระคำสั่งซื้อ",
+            "ยอดการชำระเงินทั้งหมด",
+            "รายได้ทั้งหมด",
+            "ค่าธรรมเนียมทั้งหมด",
+            "ค่าคอมมิชชั่น TikTok Shop",
+            "ค่าคำสั่งซื้อขนาดเล็ก",
+            "การปรับยอด",
+            "เหตุผลในการปรับ",
+            "รายละเอียดสินค้าที่ขายได้",
+        ),
+        (
+            "587964205966067362",
+            "คำสั่งซื้อ",
+            "2026/12/22",
+            "301.60",
+            "350",
+            "-48.40",
+            "-20",
+            "-5",
+            "0",
+            "/",
+            "/",
+        ),
+        (
+            "587717549026870738",
+            "เงินชดเชยด้านโลจิสติกส์",
+            "2026/12/16",
+            "990",
+            "0",
+            "0",
+            "0",
+            "0",
+            "990",
+            "เงินชดเชยด้านโลจิสติกส์",
+            "/",
+        ),
+    ]
+    withdrawals = [
+        ("ประเภทธุรกรรม", "ID อ้างอิง", "เวลาส่งคำขอ", "จำนวน", "สถานะ", "เวลาที่สำเร็จ", "บัญชีธนาคาร"),
+        ("การชำระเงินตามคำสั่งซื้อ", "3879251935736268522", "2026/12/22", "16941.53", "ชำระเงินแล้ว", "2026/12/22", "/"),
+        ("จำนวนเงินที่ชำระ", "3871790503109232362", "2026/12/16", "-56075", "โอนสำเร็จแล้ว", "2026/12/16", "********1139"),
+    ]
+    order_lines, payouts = parse_tiktok_rows(
+        orders, withdrawals, shop="ICE", source_file="Tiktok/ICE/ICE_week_14-20.xlsx"
+    )
+    assert [line.order_id for line in order_lines] == [
+        "587964205966067362",
+        "587717549026870738",
+    ]
+    assert order_lines[0].net == Decimal("301.60")
+    assert order_lines[0].fees[0].name == "ค่าคอมมิชชั่น TikTok Shop"
+    assert order_lines[0].fees[1].name == "ค่าคำสั่งซื้อขนาดเล็ก"
+    assert order_lines[1].kind == "adjustment"
+    assert order_lines[1].net == Decimal("990.00")
+    assert len(payouts) == 1
+    assert payouts[0].amount == Decimal("56075.00")
+    assert payouts[0].reference == "3871790503109232362"
+    assert payouts[0].payout_at is not None
+    assert payouts[0].payout_at.date().isoformat() == "2026-12-16"
 
 
 def test_po_match_prefers_exact_then_head_trim():
@@ -502,6 +574,28 @@ def test_workbook_parse_accepts_and_rejects_each_format(tmp_path):
         ],
     })
     assert workbook_parse_error(tiktok, "tiktok", "ICE") is None
+    thai_tt = tmp_path / "tt-thai.xlsx"
+    _save(thai_tt, {
+        "รายละเอียดคำสั่งซื้อ": [
+            (
+                "หมายเลขคำสั่งซื้อ/การปรับ",
+                "ประเภทธุรกรรม",
+                "เวลาที่ชำระคำสั่งซื้อ",
+                "ยอดการชำระเงินทั้งหมด",
+                "รายได้ทั้งหมด",
+                "ค่าธรรมเนียมทั้งหมด",
+                "ค่าคำสั่งซื้อขนาดเล็ก",
+                "การปรับยอด",
+                "เหตุผลในการปรับ",
+            ),
+            ("587964205966067362", "คำสั่งซื้อ", "2026/12/22", 301.6, 350, -48.4, 0, 0, "/"),
+        ],
+        "บันทึกการถอน": [
+            ("ประเภทธุรกรรม", "ID อ้างอิง", "เวลาส่งคำขอ", "จำนวน", "สถานะ", "เวลาที่สำเร็จ", "บัญชีธนาคาร"),
+            ("จำนวนเงินที่ชำระ", "3871790503109232362", "2026/12/16", -56075, "โอนสำเร็จแล้ว", "2026/12/16", "********1139"),
+        ],
+    })
+    assert workbook_parse_error(thai_tt, "tiktok", "ICE") is None
     bad_tt = tmp_path / "bad-tt.xlsx"
     _save(bad_tt, {"Sheet1": [("hello",)]})
     assert workbook_parse_error(bad_tt, "tiktok", "ICE")
