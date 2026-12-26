@@ -4,6 +4,7 @@ import psycopg2
 import pandas as pd
 import numpy as np
 
+from src.kcw.fifo_cost import spread_free_units
 from src.kcw.utils import exclude_transfer_stock_lines
 
 
@@ -369,6 +370,44 @@ def add_sales_quality_flags(
 
     return out
 
+def _share_free_pieces(
+    purchases: pd.DataFrame,
+    units: pd.Series,
+    amounts,
+    bcode_col: str,
+    date_col: str,
+) -> np.ndarray:
+    """Amounts with free pieces sharing the cost of their paid bill (``spread_free_units``).
+
+    Without it, the 0-baht line of a 10 + 1 free bill can be the "last purchase" and
+    the sale gets no real cost.
+    """
+    out = np.asarray(amounts, dtype=float).copy()
+    if "BILLNO" not in purchases.columns:
+        return out
+    blank = pd.Series("", index=purchases.index)
+    canceled = purchases.get("CANCELED", blank).astype("string").str.strip().str.upper().eq("Y")
+    rows = pd.DataFrame(
+        {
+            "line_id": np.arange(len(purchases)),
+            "bcode": purchases[bcode_col].fillna("").to_numpy(),
+            "billno": purchases["BILLNO"].astype("string").fillna("").to_numpy(),
+            "billdate": purchases[date_col].to_numpy(),
+            "supplier": purchases.get("ACCTNO", blank).astype("string").fillna("").to_numpy(),
+            "units": np.nan_to_num(units.to_numpy(dtype=float, na_value=np.nan)),
+            "amount": np.nan_to_num(out),
+        }
+    )
+    rows = rows[~canceled.fillna(False).to_numpy(dtype=bool)]
+    # Only bills with a free line can change; skip the row loop for the rest.
+    key = ["bcode", "billno", "billdate", "supplier"]
+    free = rows.loc[rows["amount"].abs() <= 1e-9, key].drop_duplicates()
+    rows = rows.merge(free, on=key, how="inner")
+    for pos, amount in spread_free_units(rows.itertuples(index=False)).items():
+        out[pos] = amount
+    return out
+
+
 def enrich_sales_with_last_purchase_cost(
     sales: pd.DataFrame,
     purchases: pd.DataFrame,
@@ -405,6 +444,10 @@ def enrich_sales_with_last_purchase_cost(
         p_amt_net = np.where(taxic.eq("Y"), p_amt * (100.0 / 107.0), p_amt)
     else:
         p_amt_net = p_amt
+
+    # MTP 0 or blank means one unit, as in the FIFO and VAT stock jobs.
+    p_units = p_qty * p_mtp.where(p_mtp.notna() & p_mtp.ne(0), 1.0)
+    p_amt_net = _share_free_pieces(p, p_units, p_amt_net, bcode_col, purch_date_col)
 
     denom = p_qty * p_mtp
     p["_UNIT_COST"] = np.where(denom != 0, p_amt_net / denom, np.nan)
