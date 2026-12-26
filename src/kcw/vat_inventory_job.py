@@ -8,7 +8,7 @@ from io import StringIO
 
 import pandas as pd
 
-from src.kcw.fifo_cost import is_transfer_bill, unit_cost_ex_vat
+from src.kcw.fifo_cost import is_transfer_bill, spread_free_units, unit_cost_ex_vat
 from src.kcw.vat_inventory import (
     KIND_RV,
     KIND_SA,
@@ -145,6 +145,7 @@ def _add_pidet(
     year_start: date,
     year_end: date,
 ) -> None:
+    shared = spread_free_units(frame.itertuples(index=False))
     for row in frame.itertuples(index=False):
         bcode = _text(row.bcode)
         billdate = _as_date(row.billdate)
@@ -155,7 +156,8 @@ def _add_pidet(
             continue
         side = books[bcode].side(site)
         is_vat = _text(row.isvat).upper() == "Y"
-        cost = unit_cost_ex_vat(_num(row.amount), abs(units), _text(row.taxic))
+        amount = shared.get(int(_num(row.line_id)), _num(row.amount))
+        cost = unit_cost_ex_vat(amount, abs(units), _text(row.taxic))
         billno = _text(row.billno)
         if billdate >= year_end:
             continue

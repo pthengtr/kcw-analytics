@@ -1,4 +1,5 @@
-from datetime import date
+from datetime import date, datetime
+from types import SimpleNamespace
 
 from src.kcw.fifo_cost import (
     CLEANUP_MOVED,
@@ -16,6 +17,7 @@ from src.kcw.fifo_cost import (
     is_transfer_bill,
     rebuild,
     sale_for_cost,
+    spread_free_units,
     unit_cost_ex_vat,
 )
 
@@ -144,3 +146,68 @@ def test_cleanup_flags():
     assert cleanup_decision(0, date(2024, 1, 1), as_of=as_of) == (False, CLEANUP_MOVED)
     assert cleanup_decision(0, date(2018, 1, 1), as_of=as_of) == (True, CLEANUP_ZERO)
     assert cleanup_decision(0, None, as_of=as_of) == (True, CLEANUP_ZERO)
+
+
+def _pi(line_id, units, amount, billno="PI1", bcode="A", taxic="N", supplier="7PB"):
+    return SimpleNamespace(
+        line_id=line_id,
+        bcode=bcode,
+        billno=billno,
+        billdate=datetime(2025, 11, 20),
+        units=units,
+        amount=amount,
+        taxic=taxic,
+        supplier=supplier,
+    )
+
+
+def test_free_pieces_share_the_cost_of_their_bill():
+    shared = spread_free_units([_pi(1, 10, 28000), _pi(2, 1, 0)])
+    assert set(shared) == {1, 2}
+    assert abs(sum(shared.values()) - 28000) < 1e-6
+    assert abs(shared[1] / 10 - 28000 / 11) < 1e-9
+    assert abs(shared[2] / 1 - 28000 / 11) < 1e-9
+
+
+def test_free_share_stays_inside_one_bill_and_one_item():
+    rows = [
+        # paid only, two prices: both costs are already counted
+        _pi(1, 5, 500),
+        _pi(2, 1, 50),
+        # free only
+        _pi(3, 4, 0, bcode="B"),
+        # paid here, free on another bill or from another supplier
+        _pi(4, 5, 500, bcode="C"),
+        _pi(5, 1, 0, bcode="C", billno="PI2"),
+        _pi(6, 1, 0, bcode="C", supplier="7XX"),
+        # transfer, return, missing bill number and missing amounts
+        _pi(7, 5, 500, billno="TF1", bcode="D"),
+        _pi(8, 1, 0, billno="TF1", bcode="D"),
+        _pi(9, 5, 500, bcode="E"),
+        _pi(10, -1, 0, bcode="E"),
+        _pi(11, 5, 500, bcode="F", billno=None),
+        _pi(12, 1, 0, bcode="F", billno=None),
+        _pi(13, 5, float("nan"), bcode="G"),
+        _pi(14, float("nan"), 0, bcode="G"),
+        _pi(15, None, None, bcode="G"),
+    ]
+    assert spread_free_units(rows) == {}
+
+
+def test_fifo_job_costs_10_plus_1_free_like_11_at_the_average():
+    from src.kcw.fifo_job import _add_pidet, _books
+
+    def result(rows):
+        books = _books()
+        _add_pidet(books, rows)
+        book = books["A"]
+        assert book.pi_units == 11
+        return rebuild(2, book.receipts, [_s(9, 2025, 12, 1, 9)], as_of=date(2026, 10, 4))
+
+    split = result([_pi(1, 10, 29960, taxic="Y"), _pi(2, 1, 0, taxic="Y")])
+    single = result([_pi(1, 11, 29960, taxic="Y")])
+    assert split.cost_complete is True
+    assert split.unassigned_qty == single.unassigned_qty == 0
+    assert abs(split.on_hand_value - single.on_hand_value) < 1e-6
+    assert abs(split.sales[0].fifo_ext_cost - 9 * 28000 / 11) < 1e-6
+    assert abs(single.sales[0].fifo_ext_cost - 9 * 28000 / 11) < 1e-6
