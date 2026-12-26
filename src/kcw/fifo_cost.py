@@ -1,7 +1,8 @@
 """Backward FIFO cost for one product.
 
 On-hand is covered by the newest costed receipts. Older receipts are assigned
-to sale lines, oldest sale first. Stock-count and transfer bills are not
+to sale lines, oldest sale first. Free pieces on a paid bill share that bill's
+cost (``spread_free_units``). Stock-count and transfer bills are not
 sales. Opening cost is not used. A 5-year window is kept only when that
 window already explains on-hand and every sale in it.
 """
@@ -107,6 +108,42 @@ def unit_cost_ex_vat(amount: float, units: float, taxic: str | None) -> float | 
     if net <= QTY_EPS:
         return None
     return net / units
+
+
+def spread_free_units(rows: Iterable) -> dict[int, float]:
+    """Line amounts for bills that key an item as paid + free (10 @ 2,800 and 1 @ 0).
+
+    The bill paid 28,000 for 11 pieces, so every piece cost 2,545.45. Each line
+    of that item gets its share of the money by units, which gives all of them
+    the same unit cost and leaves the bill total and the units unchanged.
+
+    Returns ``{line_id: amount}`` for those lines only. An item whose lines are
+    all free, or all paid, is not in the result. Rows need line_id, bcode,
+    billno, billdate, supplier, units and amount.
+    """
+    groups: dict[tuple, list] = {}
+    for row in rows:
+        billno = str(row.billno or "").strip()
+        if not billno or is_transfer_bill(billno) or not _positive(float(row.units or 0.0)):
+            continue
+        key = (
+            str(row.bcode or "").strip(),
+            billno,
+            str(row.billdate),
+            str(row.supplier or "").strip(),
+        )
+        groups.setdefault(key, []).append(row)
+    out: dict[int, float] = {}
+    for lines in groups.values():
+        amounts = [float(row.amount or 0.0) for row in lines]
+        has_free = any(abs(amount) <= QTY_EPS for amount in amounts)
+        paid = sum(amounts)
+        if not has_free or not _positive(paid) or min(amounts) < -QTY_EPS:
+            continue
+        units = sum(float(row.units) for row in lines)
+        for row in lines:
+            out[int(row.line_id)] = paid * float(row.units) / units
+    return out
 
 
 def ledger_on_hand(qty_beg: float, purchase_units: float, issue_units: float) -> float:

@@ -508,3 +508,31 @@ def test_credit_note_shows_the_sale_it_reverses():
     assert note.cost_billno == "PI1"
     assert by_bill["TAR2"].unit_cost is None
     assert by_bill["TAR2"].ref_billno == "CNTAR1"
+
+
+def test_free_pieces_share_the_bill_cost_in_vat_stock():
+    from collections import defaultdict
+
+    import pandas as pd
+
+    from src.kcw.vat_inventory_job import _add_pidet, _Book
+
+    frame = pd.DataFrame(
+        {
+            "line_id": [1, 2, 3],
+            "bcode": ["A", "A", "B"],
+            "billno": ["PI1", "PI1", None],
+            "billdate": pd.to_datetime(["2026-02-01", "2026-02-01", "2026-02-01"]),
+            "units": [10.0, 1.0, 1.0],
+            "amount": [28000.0, 0.0, float("nan")],
+            "taxic": ["N", "N", None],
+            "isvat": ["Y", "Y", "Y"],
+            "supplier": ["7PB", "7PB", None],
+        }
+    )
+    books = defaultdict(_Book)
+    _add_pidet(books, frame, "hq", year_start=date(2026, 1, 1), year_end=date(2027, 1, 1))
+    flows = books["A"].hq.purchases
+    assert [flow.units for flow in flows] == [10.0, 1.0]
+    assert all(abs(flow.unit_cost - 28000 / 11) < 1e-9 for flow in flows)
+    assert books["B"].hq.purchases[0].unit_cost == 0.0

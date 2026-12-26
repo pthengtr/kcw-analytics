@@ -28,6 +28,7 @@ from src.kcw.fifo_cost import (
     rebuild,
     receipt_for_cost,
     sale_for_cost,
+    spread_free_units,
 )
 
 _MIGRATION = (
@@ -150,6 +151,8 @@ def _add_icmas(books: dict[str, _Book], rows) -> int:
 
 def _add_pidet(books: dict[str, _Book], rows) -> int:
     n = 0
+    rows = list(rows)
+    shared = spread_free_units(rows)
     for row in rows:
         bcode = _text(row.bcode)
         if not bcode:
@@ -165,7 +168,7 @@ def _add_pidet(books: dict[str, _Book], rows) -> int:
             billno=billno,
             billdate=billdate,
             units=units,
-            amount=float(row.amount or 0.0),
+            amount=shared.get(int(row.line_id), float(row.amount or 0.0)),
             taxic=_text(row.taxic),
             supplier=_text(row.supplier),
         )
