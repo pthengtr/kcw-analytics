@@ -2,7 +2,8 @@
 
 Default age mode: never analyzed, then age >= fresh_days, then optional soft refresh.
 Delta mode (--delta): incremental snap refresh, then a finite queue of never-analyzed,
-previous errors, and products whose snap bills are newer than the insight already stored.
+previous errors, and products whose snap lines changed after the insight already stored
+(new bills, plus late, corrected or deleted ones).
 When that queue drains, the next refresh waits until 19:00 Asia/Bangkok so the
 day's bills are in before the next batch.
 
@@ -431,7 +432,7 @@ def _maybe_refresh_snap(
                     f"worker: incremental snapshot refresh site={site} snap={existing}",
                     flush=True,
                 )
-                out = refresh_snapshot_incremental(snap=existing, lookback_days=1)
+                out = refresh_snapshot_incremental(snap=existing)
                 snap_id = Path(out).parent.name if out is not None else existing
                 return snap_id, utc_now_iso()
         except FileNotFoundError:
@@ -459,10 +460,12 @@ def covered_bill_date(
     `data_through` is the snap max bill stored at generation. Older rows only
     have `facts_as_of`. A morning snap stamp (before 12:00) closed on the
     previous calendar day — the 2026-10-10 01:18 refresh included bills
-    through 2026-10-09.
+    through 2026-10-09. A `data_through` later than the insight itself came
+    from a mistyped bill date and is ignored.
     """
-    if data_through and str(data_through)[:10]:
-        return str(data_through)[:10]
+    through = str(data_through or "")[:10]
+    if through and (not generated_at or through <= str(generated_at)[:10]):
+        return through
     if not facts_as_of or not generated_at:
         return None
     try:
@@ -484,10 +487,18 @@ def delta_reason(
     facts_as_of: str | None,
     data_through: str | None,
     max_bill: str | None,
+    changed_at: str | None = None,
 ) -> str:
-    """never | moved | fresh. Supabase absence is never, even if a local row exists."""
+    """never | moved | fresh. Supabase absence is never, even if a local row exists.
+
+    `changed_at` is the snap refresh that last added, corrected or removed a line
+    for this product. It catches late bills whose date is already covered.
+    """
     if not generated_at:
         return "never"
+    changed, seen = parse_iso_dt(changed_at), parse_iso_dt(facts_as_of)
+    if changed and seen and changed > seen:
+        return "moved"
     bill = (max_bill or "")[:10]
     covered = covered_bill_date(facts_as_of, generated_at, data_through)
     if bill and covered and bill > covered:
@@ -516,20 +527,23 @@ def _delta_rebuild_lock() -> Iterator[bool]:
 def _snap_bill_index(
     snap_id: str, *, src_site: str | None = None
 ) -> tuple[str, list[tuple[str, str, int]]]:
-    """Snap facts_as_of plus (bcode, max bill date, line count) for SI/PI products."""
+    """Snap facts_as_of plus (bcode, max bill date up to today, line count) for SI/PI products."""
     snap = _open_snap(snap_id)
     try:
         meta = _snap_meta(snap)
         facts_as_of = meta.get("facts_as_of") or utc_now_iso()
         where = " WHERE src_site=?" if src_site else ""
-        params = (src_site, src_site) if src_site else ()
+        today_s = date.today().isoformat()
+        params = (today_s, src_site, today_s, src_site) if src_site else (today_s, today_s)
         rows = snap.execute(
             f"""
             SELECT bcode, MAX(max_date) AS max_date, SUM(n) AS n FROM (
-              SELECT bcode, MAX(billdate) AS max_date, COUNT(*) AS n
+              SELECT bcode, MAX(CASE WHEN billdate <= ? THEN billdate END) AS max_date,
+                     COUNT(*) AS n
               FROM sidet{where} GROUP BY bcode
               UNION ALL
-              SELECT bcode, MAX(billdate) AS max_date, COUNT(*) AS n
+              SELECT bcode, MAX(CASE WHEN billdate <= ? THEN billdate END) AS max_date,
+                     COUNT(*) AS n
               FROM pidet{where} GROUP BY bcode
             )
             GROUP BY bcode
@@ -545,6 +559,24 @@ def _snap_bill_index(
             continue
         indexed.append((bcode, str(row["max_date"] or "")[:10], int(row["n"] or 0)))
     return facts_as_of, indexed
+
+
+def _snap_line_changes(snap_id: str, *, src_site: str | None = None) -> dict[str, str]:
+    """bcode -> last refresh that changed one of its lines. Empty on older snaps."""
+    snap = _open_snap(snap_id)
+    try:
+        if not snap.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='bcode_changes'"
+        ).fetchone():
+            return {}
+        where = " WHERE src_site=?" if src_site else ""
+        rows = snap.execute(
+            f"SELECT bcode, MAX(changed_at) AS changed_at FROM bcode_changes{where} GROUP BY bcode",
+            (src_site,) if src_site else (),
+        ).fetchall()
+        return {str(r["bcode"]): str(r["changed_at"]) for r in rows}
+    finally:
+        snap.close()
 
 
 def _delta_open_counts(conn: sqlite3.Connection, *, site: str, snap_id: str) -> tuple[int, int]:
@@ -566,9 +598,9 @@ def sync_delta_queue(*, site: str, snap_id: str) -> dict[str, int]:
 
     Quiet products stay out. Call only when nothing on this window is running.
     """
-    facts_as_of, bills = _snap_bill_index(
-        snap_id, src_site=site if site == "syp" else None
-    )
+    src_site = site if site == "syp" else None
+    facts_as_of, bills = _snap_bill_index(snap_id, src_site=src_site)
+    changes = _snap_line_changes(snap_id, src_site=src_site)
     marks = remote_insight_marks(site)
     now_iso = utc_now_iso()
     due: list[tuple[str, int, int]] = []
@@ -583,6 +615,7 @@ def sync_delta_queue(*, site: str, snap_id: str) -> dict[str, int]:
                 facts_as_of=mark.get("facts_as_of"),
                 data_through=mark.get("data_through"),
                 max_bill=max_date,
+                changed_at=changes.get(bcode),
             )
         if reason == "fresh":
             counts["fresh"] += 1
@@ -1329,7 +1362,7 @@ def _run_delta_worker(
                 from src.kcw.product_insight_snapshot import refresh_snapshot_incremental
 
                 print(f"worker: incremental snapshot refresh site={site} snap={snap_id}", flush=True)
-                refresh_snapshot_incremental(snap=snap_id, lookback_days=1)
+                refresh_snapshot_incremental(snap=snap_id)
                 counts = sync_delta_queue(site=site, snap_id=snap_id)
             except Exception as exc:
                 refresh_failed = True

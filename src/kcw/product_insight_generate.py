@@ -912,16 +912,21 @@ def _parse_insight_json(content: str) -> dict[str, Any]:
     return json.loads(raw)
 
 
-def snap_max_billdate(snap: sqlite3.Connection) -> str | None:
-    """Latest SI/PI bill date in the snapshot (YYYY-MM-DD)."""
+def snap_max_billdate(snap: sqlite3.Connection, *, today: date | None = None) -> str | None:
+    """Latest SI/PI bill date in the snapshot, ignoring dates after today (YYYY-MM-DD).
+
+    One bill typed as 2050 would otherwise mark every insight as covered until 2050.
+    """
+    today_s = (today or date.today()).isoformat()
     row = snap.execute(
         """
         SELECT MAX(d) FROM (
-          SELECT MAX(billdate) AS d FROM sidet
+          SELECT MAX(billdate) AS d FROM sidet WHERE billdate <= ?
           UNION ALL
-          SELECT MAX(billdate) AS d FROM pidet
+          SELECT MAX(billdate) AS d FROM pidet WHERE billdate <= ?
         )
-        """
+        """,
+        (today_s, today_s),
     ).fetchone()
     raw = row[0] if row else None
     return str(raw)[:10] if raw else None

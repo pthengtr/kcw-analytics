@@ -447,10 +447,7 @@ def cmd_insight_snapshot(args: argparse.Namespace) -> int:
         return 0
 
     if getattr(args, "refresh_latest", False):
-        refresh_snapshot_incremental(
-            snap="latest",
-            lookback_days=int(getattr(args, "lookback_days", 1) or 1),
-        )
+        refresh_snapshot_incremental(snap="latest")
         return 0
 
     include_sites = None
@@ -897,13 +894,7 @@ def build_parser() -> argparse.ArgumentParser:
     isp.add_argument(
         "--refresh-latest",
         action="store_true",
-        help="Incremental in-place refresh of latest snap (recent SI/PI + accounts + stock)",
-    )
-    isp.add_argument(
-        "--lookback-days",
-        type=int,
-        default=1,
-        help="With --refresh-latest: re-pull from max(billdate)-N days (default 1)",
+        help="In-place refresh of latest snap (changed SI/PI lines + accounts + stock)",
     )
     isp.set_defaults(func=cmd_insight_snapshot)
     igen = sub.add_parser(
