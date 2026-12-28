@@ -1175,6 +1175,19 @@ def _run_one_idle_job(
     return True
 
 
+def _wait_for_model(model: str | None, *, retry_seconds: int) -> str:
+    """Block until the Spark answers with the wanted model, then return its id."""
+    while True:
+        try:
+            return resolve_model(model)
+        except Exception as exc:
+            print(
+                f"worker: model lookup failed: {exc}; retry in {retry_seconds}s",
+                flush=True,
+            )
+            time.sleep(retry_seconds)
+
+
 def _run_delta_worker(
     *,
     site: str,
@@ -1195,20 +1208,10 @@ def _run_delta_worker(
     refresh_hour = min(23, max(0, int(delta_refresh_hour)))
     last_snap_at = state.get("last_snap_at")
     prompt = load_prompt()
-    model_id: str | None = None
 
     def _model() -> str:
-        nonlocal model_id
-        while not model_id:
-            try:
-                model_id = resolve_model(model)
-            except Exception as exc:
-                print(
-                    f"worker: model lookup failed: {exc}; retry in {idle_seconds}s",
-                    flush=True,
-                )
-                time.sleep(idle_seconds)
-        return model_id
+        """Loaded model id. Waits here while the Spark is down so no job is claimed or failed."""
+        return _wait_for_model(model, retry_seconds=min(30, idle_seconds))
 
     schedule = (
         f"every={every_hours}h"
@@ -1264,7 +1267,7 @@ def _run_delta_worker(
             continue
 
         if pending:
-            _model()
+            model_id = _model()
             item = claim_next_delta(site=site, snap_id=snap_id)
             if item is None or item.get("_contended"):
                 time.sleep(1)
@@ -1285,7 +1288,7 @@ def _run_delta_worker(
                     window=DELTA_WINDOW,
                     facts_as_of=item.get("facts_as_of") or utc_now_iso(),
                     prompt=prompt,
-                    model=_model(),
+                    model=model_id,
                 )
                 jobs_done += 1
                 print(

@@ -36,6 +36,9 @@ _LAN_TAILSCALE = {
     "http://192.168.1.43:8000/v1": "http://100.69.200.15:8000/v1",  # spark-50be
 }
 _SPARK_PROBE_SECONDS = 2.0
+# A normal insight takes about 70s. If the Spark loses power mid-request the socket
+# never closes, so a long timeout leaves the worker waiting on a dead connection.
+SPARK_CHAT_TIMEOUT_SECONDS = 600
 _active_spark: str | None = None
 
 
@@ -873,7 +876,7 @@ def _spark_chat(*, model: str, system: str, user: str, temperature: float) -> tu
         )
         t0 = time.time()
         try:
-            with urllib.request.urlopen(req, timeout=3600) as r:
+            with urllib.request.urlopen(req, timeout=SPARK_CHAT_TIMEOUT_SECONDS) as r:
                 body = json.load(r)
         except urllib.error.URLError as exc:
             if not _connect_failure(exc) or _attempt == 1:

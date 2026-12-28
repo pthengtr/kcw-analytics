@@ -174,3 +174,21 @@ def test_fresh_supabase_row_is_not_due():
         soft_min_days=7,
     )
     assert kind == "fresh"
+
+
+def test_worker_waits_for_the_spark_instead_of_failing_jobs(monkeypatch):
+    import src.kcw.product_insight_worker as worker
+
+    answers = iter([OSError("connection refused"), OSError("connection refused"), "glm"])
+
+    def lookup(_model):
+        got = next(answers)
+        if isinstance(got, Exception):
+            raise got
+        return got
+
+    naps = []
+    monkeypatch.setattr(worker, "resolve_model", lookup)
+    monkeypatch.setattr(worker.time, "sleep", naps.append)
+    assert worker._wait_for_model("glm", retry_seconds=30) == "glm"
+    assert naps == [30, 30]
