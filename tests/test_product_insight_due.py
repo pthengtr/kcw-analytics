@@ -77,6 +77,28 @@ def test_stored_data_through_wins_over_the_stamp():
     assert covered == "2026-10-16"
 
 
+def test_data_through_after_the_insight_is_ignored():
+    # DC261111071 was typed as 2050-11-20 and marked 6,813 insights as covered.
+    covered = covered_bill_date(
+        "2026-11-23T19:01:00+07:00",
+        "2026-11-24T02:00:00+07:00",
+        data_through="2050-11-20",
+    )
+    assert covered == "2026-11-23"
+
+
+def test_late_bill_with_a_covered_date_is_moved():
+    mark = dict(
+        generated_at="2026-12-20T20:00:00+07:00",
+        facts_as_of="2026-12-20T19:01:00+07:00",
+        data_through="2026-12-20",
+        max_bill="2026-12-20",
+    )
+    assert delta_reason(**mark, changed_at="2026-12-21T19:01:00+07:00") == "moved"
+    assert delta_reason(**mark, changed_at="2026-12-20T19:01:00+07:00") == "fresh"
+    assert delta_reason(**mark) == "fresh"
+
+
 def test_delta_reason_never_moved_and_quiet():
     assert (
         delta_reason(

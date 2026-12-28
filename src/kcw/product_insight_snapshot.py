@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections import Counter
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -38,6 +39,41 @@ ICMAS_COLS = (
     "QTYMIN",
     "QTYMAX",
 )
+
+
+_SIDET_SQL = """
+    SELECT LTRIM(RTRIM(d.BCODE)) AS BCODE,
+           LTRIM(RTRIM(d.BILLNO)) AS BILLNO,
+           d.BILLDATE, d.QTY, d.UI, d.PRICE, d.AMOUNT,
+           h.JOURMODE
+    FROM dbo.SIDET d
+    LEFT JOIN dbo.SIMAS h
+      ON LTRIM(RTRIM(h.BILLNO)) = LTRIM(RTRIM(d.BILLNO))
+    WHERE d.BILLDATE >= :cutoff
+      AND LTRIM(RTRIM(d.BCODE)) <> ''
+"""
+_PIDET_SQL = """
+    SELECT LTRIM(RTRIM(BCODE)) AS BCODE,
+           LTRIM(RTRIM(BILLNO)) AS BILLNO,
+           BILLDATE, QTY, UI, PRICE, AMOUNT, BILLTYPE
+    FROM dbo.PIDET
+    WHERE BILLDATE >= :cutoff
+      AND LTRIM(RTRIM(BCODE)) <> ''
+"""
+# table -> (PARTS9 query, snap columns in the same order as the query)
+_LINE_SOURCES = {
+    "sidet": (
+        _SIDET_SQL,
+        ("bcode", "billno", "billdate", "qty", "ui", "price", "amount", "jourmode"),
+    ),
+    "pidet": (
+        _PIDET_SQL,
+        ("bcode", "billno", "billdate", "qty", "ui", "price", "amount", "billtype"),
+    ),
+}
+# A PARTS9 read this much smaller than the snap is a bad read, not real deletions.
+_MIN_LIVE_RATIO = 0.9
+_RECENT_HEADER_DAYS = 7
 
 
 def _snap_id_now() -> str:
@@ -188,6 +224,12 @@ def _init_stock_pimas(conn: sqlite3.Connection) -> None:
           acctname TEXT,
           PRIMARY KEY (src_site, billno)
         );
+        CREATE TABLE IF NOT EXISTS bcode_changes (
+          src_site TEXT NOT NULL,
+          bcode TEXT NOT NULL,
+          changed_at TEXT NOT NULL,
+          PRIMARY KEY (src_site, bcode)
+        );
         """
     )
 
@@ -241,44 +283,11 @@ def _extract_si_pi(
     *,
     src_site: str,
     cutoff: str,
-    replace_from: bool = False,
 ) -> tuple[int, int]:
-    """Pull SIDET(+JOURMODE) and PIDET for one PARTS9 site into the snap.
-
-    If replace_from, delete existing SI/PI rows with billdate >= cutoff for this
-    src_site first (used by incremental refresh with a lookback overlap).
-    """
-    if replace_from:
-        d_si = conn.execute(
-            "DELETE FROM sidet WHERE src_site=? AND billdate >= ?",
-            (src_site, cutoff),
-        ).rowcount
-        d_pi = conn.execute(
-            "DELETE FROM pidet WHERE src_site=? AND billdate >= ?",
-            (src_site, cutoff),
-        ).rowcount
-        conn.commit()
-        print(
-            f"{src_site} replace_from>={cutoff}: deleted sidet={d_si} pidet={d_pi}",
-            flush=True,
-        )
-
+    """Pull SIDET(+JOURMODE) and PIDET for one PARTS9 site into the snap."""
     print(f"extracting {src_site} SIDET …", flush=True)
     with eng.connect() as db:
-        si_sql = text(
-            """
-            SELECT LTRIM(RTRIM(d.BCODE)) AS BCODE,
-                   LTRIM(RTRIM(d.BILLNO)) AS BILLNO,
-                   d.BILLDATE, d.QTY, d.UI, d.PRICE, d.AMOUNT,
-                   h.JOURMODE
-            FROM dbo.SIDET d
-            LEFT JOIN dbo.SIMAS h
-              ON LTRIM(RTRIM(h.BILLNO)) = LTRIM(RTRIM(d.BILLNO))
-            WHERE d.BILLDATE >= :cutoff
-              AND LTRIM(RTRIM(d.BCODE)) <> ''
-            """
-        )
-        result = db.execute(si_sql, {"cutoff": cutoff})
+        result = db.execute(text(_SIDET_SQL), {"cutoff": cutoff})
         batch: list[tuple] = []
         n_si = 0
         while True:
@@ -321,17 +330,7 @@ def _extract_si_pi(
         print(f"{src_site} sidet_total={n_si}", flush=True)
 
         print(f"extracting {src_site} PIDET …", flush=True)
-        pi_sql = text(
-            """
-            SELECT LTRIM(RTRIM(BCODE)) AS BCODE,
-                   LTRIM(RTRIM(BILLNO)) AS BILLNO,
-                   BILLDATE, QTY, UI, PRICE, AMOUNT, BILLTYPE
-            FROM dbo.PIDET
-            WHERE BILLDATE >= :cutoff
-              AND LTRIM(RTRIM(BCODE)) <> ''
-            """
-        )
-        result = db.execute(pi_sql, {"cutoff": cutoff})
+        result = db.execute(text(_PIDET_SQL), {"cutoff": cutoff})
         batch = []
         n_pi = 0
         while True:
@@ -901,145 +900,191 @@ def enrich_snapshot(
         conn.close()
 
 
-def _incremental_since(
-    conn: sqlite3.Connection,
-    meta: dict[str, str],
-    lookback_days: int = 1,
-    today: date | None = None,
-) -> str:
-    """Date to re-pull from: latest SI/PI bill on or before today, minus lookback.
+def _line_key(row) -> tuple:
+    """One SI/PI line as the snap stores it: numbers as float, the rest as text."""
+    out = []
+    for i, v in enumerate(row):
+        v = _ser(v)
+        if v is not None:
+            v = float(v) if i in (3, 5, 6) else str(v)
+        out.append(v)
+    return tuple(out)
 
-    Future-dated lines (open POs stamped ahead of today) must not move the
-    window past real sales, or the next refresh skips them.
+
+def _reconcile_lines(
+    conn: sqlite3.Connection,
+    eng,
+    *,
+    src_site: str,
+    cutoff: str,
+    changed_at: str,
+) -> dict[str, object]:
+    """Make this site's SI/PI lines match PARTS9 and stamp the products that changed.
+
+    Compares every line since cutoff rather than a recent date window, so bills
+    entered late, corrected or deleted are caught whatever their bill date, and a
+    site that was offline for days catches up on its own.
     """
-    today = today or date.today()
-    today_s = today.isoformat()
-    row = conn.execute(
-        """
-        SELECT MAX(d) FROM (
-          SELECT MAX(billdate) AS d FROM sidet WHERE billdate <= ?
-          UNION ALL
-          SELECT MAX(billdate) AS d FROM pidet WHERE billdate <= ?
-        )
-        """,
-        (today_s, today_s),
-    ).fetchone()
-    raw = (row[0] if row else None) or meta.get("facts_as_of") or meta.get("cutoff")
-    if not raw:
-        return (today - timedelta(days=7)).isoformat()
+    deletes: dict[str, list[tuple[int]]] = {}
+    inserts: dict[str, list[tuple]] = {}
+    billnos: dict[str, set[str]] = {}
+    changed: set[str] = set()
+
+    # Read and compare both tables first, so the write transaction stays short.
+    with eng.connect() as db:
+        for table, (sql, cols) in _LINE_SOURCES.items():
+            live = Counter(_line_key(r) for r in db.execute(text(sql), {"cutoff": cutoff}))
+            n_live = sum(live.values())
+            gone: list[tuple[int]] = []
+            touched: set[str] = set()
+            n_snap = 0
+            for row in conn.execute(
+                f"SELECT rowid, {', '.join(cols)} FROM {table} "
+                "WHERE src_site=? AND billdate >= ?",
+                (src_site, cutoff),
+            ):
+                n_snap += 1
+                key = _line_key(tuple(row)[1:])
+                if live.get(key, 0) > 0:
+                    live[key] -= 1
+                    continue
+                gone.append((row[0],))
+                changed.add(key[0])
+                touched.add(key[1] or "")
+            if n_live < n_snap * _MIN_LIVE_RATIO:
+                raise RuntimeError(
+                    f"{src_site} {table}: PARTS9 returned {n_live} lines but the snap has "
+                    f"{n_snap}; refusing to delete"
+                )
+            fresh = list(live.elements())
+            changed.update(k[0] for k in fresh)
+            touched.update(k[1] or "" for k in fresh)
+            deletes[table], inserts[table] = gone, fresh
+            billnos[table] = touched - {""}
+            print(
+                f"{src_site} {table} live={n_live} snap={n_snap} "
+                f"added={len(fresh)} removed={len(gone)}",
+                flush=True,
+            )
+
     try:
-        base = date.fromisoformat(str(raw)[:10])
-    except ValueError:
-        base = today - timedelta(days=7)
-    if base > today:
-        base = today
-    return (base - timedelta(days=max(0, int(lookback_days)))).isoformat()
+        for table, (_sql, cols) in _LINE_SOURCES.items():
+            conn.executemany(f"DELETE FROM {table} WHERE rowid=?", deletes[table])
+            conn.executemany(
+                f"INSERT INTO {table}({', '.join(cols)}, src_site) VALUES (?,?,?,?,?,?,?,?,?)",
+                [(*key, src_site) for key in inserts[table]],
+            )
+        conn.executemany(
+            "INSERT OR REPLACE INTO bcode_changes(src_site,bcode,changed_at) VALUES (?,?,?)",
+            [(src_site, bcode, changed_at) for bcode in sorted(changed)],
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return {
+        "sidet_added": len(inserts["sidet"]),
+        "sidet_removed": len(deletes["sidet"]),
+        "pidet_added": len(inserts["pidet"]),
+        "pidet_removed": len(deletes["pidet"]),
+        "products_changed": len(changed),
+        "billnos": billnos,
+    }
 
 
 def refresh_snapshot_incremental(
     *,
     snap: str = "latest",
     sites: list[str] | None = None,
-    lookback_days: int = 1,
 ) -> Path:
-    """In-place weekly-style refresh: append recent SI/PI, scoped accounts, restock ICMAS.
+    """In-place refresh: bring SI/PI lines, their headers and ICMAS stock up to date.
 
-    Keeps the same snap id. Deletes+reloads SI/PI from (max_billdate - lookback) so
-    late postings do not duplicate. Then pulls PIMAS/SIMAS only for snap billnos and
-    refreshes HQ+SYP stock for active bcodes.
+    Keeps the same snap id. If a secondary site (SYP) is unreachable the refresh
+    still completes for the primary one; the next refresh picks up what was missed.
     """
     from src.kcw.product_insight_store import resolve_snap_id
 
     snap_id = resolve_snap_id(snap)
     out = snap_path(snap_id)
-    conn = sqlite3.connect(str(out))
+    conn = sqlite3.connect(str(out), timeout=60)
     try:
         _ensure_ops_tables(conn)
         meta = {r[0]: r[1] for r in conn.execute("SELECT key, value FROM meta")}
         sites = _resolve_snap_sites(meta, sites)
-        since = _incremental_since(conn, meta, lookback_days=lookback_days)
+        primary = meta.get("site") or "hq"
+        cutoff = meta.get("cutoff") or (date.today() - timedelta(days=5 * 365)).isoformat()
         facts_as_of = utc_now_iso()
+        recent = (date.today() - timedelta(days=_RECENT_HEADER_DAYS)).isoformat()
         print(
-            f"incremental refresh snap={snap_id} sites={sites} since={since} "
-            f"lookback_days={lookback_days}",
+            f"incremental refresh snap={snap_id} sites={sites} cutoff={cutoff}",
             flush=True,
         )
 
         totals: dict[str, dict[str, int]] = {}
+        failed: dict[str, str] = {}
         for src in sites:
-            eng = mssql_engine(src)
-            n_si, n_pi = _extract_si_pi(
-                conn, eng, src_site=src, cutoff=since, replace_from=True
-            )
-            pi_bills = _distinct_billnos(conn, "pidet", src)
-            si_bills = _distinct_billnos(conn, "sidet", src)
-            # Only re-fetch headers for bills in the refresh window to keep it cheap.
-            pi_recent = [
-                str(r[0]).strip()
-                for r in conn.execute(
-                    "SELECT DISTINCT billno FROM pidet WHERE src_site=? AND billdate >= ?",
-                    (src, since),
+            try:
+                eng = mssql_engine(src)
+                res = _reconcile_lines(
+                    conn, eng, src_site=src, cutoff=cutoff, changed_at=facts_as_of
                 )
-                if r[0]
-            ]
-            si_recent = [
-                str(r[0]).strip()
-                for r in conn.execute(
-                    "SELECT DISTINCT billno FROM sidet WHERE src_site=? AND billdate >= ?",
-                    (src, since),
-                )
-                if r[0]
-            ]
-            print(
-                f"{src} account refresh recent_pi={len(pi_recent)}/{len(pi_bills)} "
-                f"recent_si={len(si_recent)}/{len(si_bills)}",
-                flush=True,
-            )
-            n_pm = _extract_pimas(conn, eng, src_site=src, billnos=pi_recent)
-            n_sm = _extract_simas(conn, eng, src_site=src, billnos=si_recent)
-            totals[src] = {"sidet": n_si, "pidet": n_pi, "pimas": n_pm, "simas": n_sm}
+                touched = res.pop("billnos")
+                for table, extract in (("pidet", _extract_pimas), ("sidet", _extract_simas)):
+                    bills = set(touched[table]) | {
+                        str(r[0]).strip()
+                        for r in conn.execute(
+                            f"SELECT DISTINCT billno FROM {table} "
+                            "WHERE src_site=? AND billdate >= ?",
+                            (src, recent),
+                        )
+                        if r[0]
+                    }
+                    header = "pimas" if table == "pidet" else "simas"
+                    res[header] = extract(conn, eng, src_site=src, billnos=sorted(bills))
+                totals[src] = res
+            except Exception as exc:
+                if src == primary:
+                    raise
+                failed[src] = f"{type(exc).__name__}: {exc}"[:500]
+                print(f"WARNING {src} skipped this refresh: {failed[src]}", flush=True)
 
         bcodes = _snap_active_bcodes(conn)
         print(f"active_bcodes={len(bcodes)}", flush=True)
-        primary = meta.get("site") or "hq"
         for src in sites:
-            eng = mssql_engine(src)
-            _extract_icmas_for_bcodes(
-                conn,
-                eng,
-                src_site=src,
-                bcodes=bcodes,
-                write_master=(src == primary),
-                only_missing=(src != primary),
-                write_stock=True,
-            )
+            if src in failed:
+                continue
+            try:
+                _extract_icmas_for_bcodes(
+                    conn,
+                    mssql_engine(src),
+                    src_site=src,
+                    bcodes=bcodes,
+                    write_master=True,
+                    only_missing=(src != primary),
+                    write_stock=True,
+                )
+            except Exception as exc:
+                if src == primary:
+                    raise
+                failed[src] = f"{type(exc).__name__}: {exc}"[:500]
+                print(f"WARNING {src} stock skipped this refresh: {failed[src]}", flush=True)
 
-        conn.execute(
-            "INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)",
-            ("facts_as_of", facts_as_of),
-        )
-        conn.execute(
-            "INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)",
-            ("refreshed_at", facts_as_of),
-        )
-        conn.execute(
-            "INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)",
-            ("refresh_since", since),
-        )
+        marks = [("facts_as_of", facts_as_of), ("refreshed_at", facts_as_of)]
+        marks += [(f"refreshed_at_{src}", facts_as_of) for src in sites if src not in failed]
+        conn.executemany("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)", marks)
         conn.commit()
         n_st = conn.execute("SELECT src_site, COUNT(*) FROM icmas_stock GROUP BY 1").fetchall()
         _write_snap_meta_json(
             out,
             {
-                "facts_as_of": facts_as_of,
-                "refreshed_at": facts_as_of,
-                "refresh_since": since,
+                **dict(marks),
                 "refresh_totals": totals,
+                "refresh_failed": failed,
                 "icmas_stock": {k: v for k, v in n_st},
                 "path": str(out),
             },
         )
-        print(f"incremental refresh done snap={out} since={since}", flush=True)
+        print(f"incremental refresh done snap={out} totals={totals} failed={failed}", flush=True)
         return out
     finally:
         conn.close()
