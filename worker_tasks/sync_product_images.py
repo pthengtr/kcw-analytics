@@ -54,6 +54,43 @@ PRODUCT_IMAGE_INDEX_SOURCE = env("PRODUCT_IMAGE_INDEX_SOURCE", "db").strip().low
 MANIFEST_PATH = LEGACY_IMAGE_DIR / "_product_image_sync_manifest.json"
 QUARANTINE_DIR = LEGACY_IMAGE_DIR / "_deleted"
 
+def mount_fstype(path: Path) -> str:
+    """Filesystem type of the mount that holds path (Linux)."""
+    target = path.resolve()
+    best_len, best_type = -1, ""
+
+    with open("/proc/self/mountinfo", encoding="utf-8") as f:
+        for line in f:
+            left, _, right = line.partition(" - ")
+            raw = left.split()[4]
+            for code, char in (("\\040", " "), ("\\011", "\t"), ("\\134", "\\")):
+                raw = raw.replace(code, char)
+            mount_point = Path(raw)
+
+            # >= : a later mount on the same path hides the earlier one.
+            if target.is_relative_to(mount_point) and len(mount_point.parts) >= best_len:
+                best_len, best_type = len(mount_point.parts), right.split()[0]
+
+    return best_type
+
+
+def require_share_mounted():
+    """
+    When the KSS Picture mount is down, its mount point is still a normal local
+    folder. Writing there reports success but PARTS9 never sees the images.
+    """
+    if os.name == "nt":
+        return
+
+    fstype = mount_fstype(LEGACY_IMAGE_DIR)
+    if not fstype.startswith(("fuse.", "cifs", "smb", "nfs")):
+        raise SystemExit(
+            f"KSS Picture share is not mounted at {LEGACY_IMAGE_DIR} "
+            f"(filesystem: {fstype or 'unknown'}). Refusing to sync to a local folder. "
+            "Check: systemctl --user status rclone-kss-picture.service"
+        )
+
+
 if os.name == "nt":
     LEGACY_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
     QUARANTINE_DIR.mkdir(parents=True, exist_ok=True)
@@ -62,6 +99,7 @@ elif not LEGACY_IMAGE_DIR.is_dir():
         f"LEGACY_PRODUCT_IMAGE_DIR is not a directory: {LEGACY_IMAGE_DIR}"
     )
 else:
+    require_share_mounted()
     QUARANTINE_DIR.mkdir(parents=True, exist_ok=True)
 
 supabase = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
@@ -417,6 +455,8 @@ def main():
                 }
             )
 
+    # The mount may have dropped during the run.
+    require_share_mounted()
     save_manifest(manifest)
 
     report["finished_at"] = now_iso()
